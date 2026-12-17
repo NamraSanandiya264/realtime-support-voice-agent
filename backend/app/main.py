@@ -1,12 +1,14 @@
 """FastAPI server exposing SmallWebRTC signaling endpoints and the prebuilt test client."""
 
+import asyncio
+import socket
 import sys
 import uuid
 from contextlib import asynccontextmanager
 from typing import Any
 
 import uvicorn
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import RedirectResponse
 from loguru import logger
 from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
@@ -18,7 +20,32 @@ from pipecat.transports.smallwebrtc.request_handler import (
 from pipecat_ai_small_webrtc_prebuilt.frontend import SmallWebRTCPrebuiltUI
 
 from app.config import get_settings
+from app.db.session import close_db, init_db
 from app.pipeline.bot import run_bot
+from app.services.otp_service import close_redis, get_latest_otp, mock_sms_broadcaster
+
+_ORIGINAL_GETADDRINFO = socket.getaddrinfo
+_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", None})
+
+
+def _prefer_ipv4_getaddrinfo(
+    host: Any,
+    port: Any,
+    family: int = 0,
+    type: int = 0,
+    proto: int = 0,
+    flags: int = 0,
+):
+    """Avoid IPv6 handshake hangs on networks with broken IPv6 routing."""
+    results = _ORIGINAL_GETADDRINFO(host, port, family, type, proto, flags)
+    if family == 0 and host not in _LOCAL_HOSTS:
+        ipv4_results = [entry for entry in results if entry[0] == socket.AF_INET]
+        if ipv4_results:
+            return ipv4_results
+    return results
+
+
+socket.getaddrinfo = _prefer_ipv4_getaddrinfo
 
 settings = get_settings()
 
@@ -49,7 +76,17 @@ def _require_configured_keys() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Validate configuration on startup and clean up WebRTC peers on shutdown."""
+    """Initialize PostgreSQL schema on startup and clean up connections on shutdown."""
+    try:
+        await init_db()
+        logger.info("PostgreSQL schema verified.")
+    except Exception as exc:
+        logger.error(
+            "Failed to initialize PostgreSQL ({}). Ensure Docker Postgres is running.",
+            exc,
+        )
+        raise
+
     missing = settings.missing_api_keys()
     if missing:
         logger.warning(
@@ -58,19 +95,29 @@ async def lifespan(_app: FastAPI):
             ", ".join(missing),
         )
     else:
-        logger.info("All Phase 1 provider API keys loaded.")
+        logger.info("All required provider API keys loaded.")
+
+    loop_module = type(asyncio.get_running_loop()).__module__
+    if "uvloop" in loop_module:
+        logger.warning(
+            "Running under uvloop ({}). uvloop bypasses socket.getaddrinfo IPv4 preference "
+            "and may cause provider handshake timeouts; start uvicorn with `--loop asyncio`.",
+            loop_module,
+        )
 
     yield
 
-    logger.info("Shutting down SmallWebRTC request handler...")
+    logger.info("Shutting down SmallWebRTC handler, Redis, and PostgreSQL...")
     active_sessions.clear()
     await small_webrtc_handler.close()
+    await close_redis()
+    await close_db()
 
 
 app = FastAPI(
     title="Voice Ops Agent",
-    description="Phase 1 real-time WebRTC customer support voice agent.",
-    version="0.1.0",
+    description="Phase 2 real-time WebRTC support voice agent with PostgreSQL, Redis, and Pipecat Flows OTP gate.",
+    version="0.2.0",
     lifespan=lifespan,
 )
 
@@ -90,10 +137,42 @@ async def health() -> dict[str, object]:
     missing = settings.missing_api_keys()
     return {
         "status": "ok",
-        "phase": 1,
+        "phase": 2,
         "keys_configured": len(missing) == 0,
         "missing_keys": missing,
     }
+
+
+@app.get("/api/debug/latest-otp")
+async def debug_latest_otp() -> dict[str, Any]:
+    """Return the most recently generated mock SMS OTP from Redis for local testing."""
+    latest = await get_latest_otp()
+    if latest is None:
+        return {
+            "active": False,
+            "otp": None,
+            "message": "No active OTP generated yet.",
+        }
+    return {
+        "active": True,
+        **latest,
+    }
+
+
+@app.websocket("/ws/mock-sms")
+async def ws_mock_sms(websocket: WebSocket) -> None:
+    """Stream newly generated mock SMS OTP codes to connected clients in real time."""
+    await mock_sms_broadcaster.connect(websocket)
+    try:
+        latest = await get_latest_otp()
+        if latest is not None:
+            await websocket.send_json({"event": "mock_sms_otp", **latest})
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        await mock_sms_broadcaster.disconnect(websocket)
+    except Exception:
+        await mock_sms_broadcaster.disconnect(websocket)
 
 
 @app.post("/start")
@@ -172,5 +251,6 @@ if __name__ == "__main__":
         "app.main:app",
         host=settings.host,
         port=settings.port,
+        loop="asyncio",
         reload=True,
     )

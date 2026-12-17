@@ -33,16 +33,41 @@ class Settings(BaseSettings):
         description="Cartesia voice UUID",
     )
 
-    # Silero VAD parameters for low-latency barge-in
+    # Silero VAD & turn-taking parameters
     vad_confidence: float = Field(default=0.7, ge=0.0, le=1.0)
     vad_start_secs: float = Field(default=0.2, ge=0.0)
     vad_stop_secs: float = Field(default=0.2, ge=0.0)
     vad_min_volume: float = Field(default=0.6, ge=0.0, le=1.0)
+    digit_turn_timeout_secs: float = Field(
+        default=1.0,
+        ge=0.0,
+        description="Extra silence floor (seconds) while collecting phone digits or OTP",
+    )
+    waiting_filler_delay_secs: float = Field(
+        default=2.5,
+        ge=0.0,
+        description="Seconds of LLM silence before speaking a brief acknowledgement filler (0 disables)",
+    )
 
     # FastAPI / Uvicorn server configuration
     host: str = Field(default="0.0.0.0")
     port: int = Field(default=7860, ge=1, le=65535)
     log_level: str = Field(default="INFO")
+
+    # PostgreSQL, Redis & OTP settings (Phase 2)
+    database_url: str = Field(
+        default="postgresql+asyncpg://postgres:postgres@localhost:5432/voice_ops",
+        description="Async SQLAlchemy PostgreSQL connection URL",
+    )
+    redis_url: str = Field(
+        default="redis://localhost:6379/0",
+        description="Redis connection URL for OTP state",
+    )
+    otp_ttl_seconds: int = Field(
+        default=300,
+        ge=30,
+        description="OTP expiration time-to-live in seconds",
+    )
 
     def missing_api_keys(self) -> list[str]:
         """Return environment variable names that are unset or still placeholders."""
