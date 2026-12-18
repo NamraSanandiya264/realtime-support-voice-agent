@@ -2,7 +2,9 @@
 
 import asyncio
 from collections import defaultdict
+from datetime import UTC, datetime
 from functools import wraps
+from typing import Any
 
 import deepgram.listen.v1.client as deepgram_v1_client
 import deepgram.listen.v1.raw_client as deepgram_raw_client
@@ -58,9 +60,12 @@ from pipecat.turns.user_turn_strategies import (
 from pipecat.workers.runner import WorkerRunner
 
 from app.config import Settings, get_settings
+from app.db.models import CallSession
+from app.db.session import async_session_factory
 from app.pipeline.flows import create_greet_and_identify_node
 from app.pipeline.prompts import WELCOME_GREETING
 from app.services.confirmation_service import invalidate_pending_for_session
+from app.services.event_bus import agent_desk_bus
 
 DIGIT_COLLECTION_NODES = frozenset({"greet_and_identify", "verify_otp"})
 
@@ -225,7 +230,7 @@ def _apply_node_turn_timeout(
 
 
 class _LLMUsageObserver(BaseObserver):
-    """Logs input/output tokens per node, enforces read-back guards, and ends call post-handoff."""
+    """Logs input/output tokens, captures transcripts, enforces read-back guards, and ends handoff."""
 
     def __init__(
         self,
@@ -240,6 +245,7 @@ class _LLMUsageObserver(BaseObserver):
         self.current_node: str = "uninitialized"
         self._seen_frame_ids: set[int] = set()
         self._readback_interrupted: bool = False
+        self._assistant_buffer: list[str] = []
         self.requests: int = 0
         self.total_input_tokens: int = 0
         self.total_output_tokens: int = 0
@@ -250,10 +256,56 @@ class _LLMUsageObserver(BaseObserver):
     def set_current_node(self, node: str) -> None:
         self.current_node = node
 
+    def _record_transcript(self, role: str, text: str) -> None:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return
+        node = self.current_node
+        transcript = self._flow_state.setdefault("transcript", [])
+        transcript.append(
+            {
+                "role": role,
+                "text": cleaned,
+                "node": node,
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+        )
+        if node == "authenticated_support" and role == "assistant":
+            self._flow_state["had_support_response"] = True
+        sess_id = str(self._flow_state.get("session_id") or self._pc_id)
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(
+                agent_desk_bus.append_transcript(
+                    session_id=sess_id,
+                    role=role,
+                    text=cleaned,
+                    node=node,
+                )
+            )
+        except RuntimeError:
+            pass
+
+    def flush_assistant_buffer(self) -> None:
+        if not self._assistant_buffer:
+            return
+        full_text = "".join(self._assistant_buffer).strip()
+        self._assistant_buffer.clear()
+        if full_text:
+            self._record_transcript("assistant", full_text)
+
     async def on_push_frame(self, data: FramePushed) -> None:
         if not data.first_push:
             return
         frame = data.frame
+
+        if isinstance(frame, TTSSpeakFrame) and getattr(frame, "append_to_context", True):
+            self._record_transcript("assistant", frame.text)
+        elif isinstance(frame, LLMTextFrame) and not getattr(frame, "skip_tts", False):
+            if frame.text:
+                self._assistant_buffer.append(frame.text)
+        elif isinstance(frame, (LLMFullResponseEndFrame, InterruptionFrame, EndFrame)):
+            self.flush_assistant_buffer()
 
         if self._flow_state.get("in_human_handoff"):
             if isinstance(frame, (BotStartedSpeakingFrame, TTSSpeakFrame)):
@@ -485,6 +537,69 @@ def _build_tts_service(settings: Settings) -> ElevenLabsTTSService:
     )
 
 
+async def _create_call_session_record(session_id: str) -> None:
+    """Persist a new CallSession row cleanly without blocking WebRTC audio."""
+    try:
+        async with async_session_factory() as db:
+            existing = await db.get(CallSession, session_id)
+            if existing is None:
+                db.add(
+                    CallSession(
+                        id=session_id,
+                        outcome="active",
+                        otp_status="not_started",
+                        last_node="greet_and_identify",
+                        transcript=[],
+                    )
+                )
+                await db.commit()
+    except Exception as exc:
+        logger.debug(f"CallSession creation skipped for {session_id}: {exc}")
+
+
+async def _finalize_call_session_record(
+    session_id: str,
+    flow_state: dict[str, Any],
+) -> str:
+    """Update CallSession outcome, OTP state, and full transcript on call end."""
+    verified = bool(flow_state.get("verified", False))
+    in_handoff = bool(flow_state.get("in_human_handoff", False))
+    otp_status = str(flow_state.get("otp_status") or ("verified" if verified else "not_started"))
+    last_node = str(flow_state.get("last_node") or "greet_and_identify")
+    transcript = list(flow_state.get("transcript") or [])
+    if not verified:
+        transcript = [t for t in transcript if t.get("role") != "tool"]
+
+    if in_handoff:
+        outcome = "escalated_to_human"
+    elif verified and (flow_state.get("last_transaction_id") or flow_state.get("had_support_response")):
+        outcome = "resolved"
+    else:
+        outcome = "dropped"
+
+    try:
+        async with async_session_factory() as db:
+            call_sess = await db.get(CallSession, session_id)
+            if call_sess is None:
+                call_sess = CallSession(id=session_id)
+                db.add(call_sess)
+            elif call_sess.outcome == "escalated_to_human":
+                outcome = "escalated_to_human"
+
+            call_sess.ended_at = datetime.now(UTC)
+            call_sess.outcome = outcome
+            call_sess.otp_status = otp_status
+            call_sess.last_node = last_node
+            call_sess.caller_reason = flow_state.get("caller_reason")
+            call_sess.customer_id = flow_state.get("customer_id") if verified else None
+            call_sess.transcript = transcript
+            await db.commit()
+    except Exception as exc:
+        logger.debug(f"CallSession finalization skipped for {session_id}: {exc}")
+
+    return outcome
+
+
 async def run_bot(
     webrtc_connection: SmallWebRTCConnection,
     settings: Settings | None = None,
@@ -520,6 +635,10 @@ async def run_bot(
         "suppress_filler": False,
         "handoff_bot_started": False,
         "handoff_end_sent": False,
+        "last_node": "greet_and_identify",
+        "otp_status": "not_started",
+        "had_support_response": False,
+        "transcript": [],
         "attempted_actions": [],
         "tool_latencies_ms": [],
         "retrieval_latencies_ms": [],
@@ -627,13 +746,17 @@ async def run_bot(
             await worker.queue_frame(EndFrame())
 
     @context_aggregator.user().event_handler("on_user_turn_stopped")
-    async def on_user_turn_stopped(_aggregator, _strategy, _message) -> None:
+    async def on_user_turn_stopped(_aggregator, _strategy, message) -> None:
         flow_manager.state["user_turn_seq"] = int(flow_manager.state.get("user_turn_seq", 0)) + 1
+        user_text = (getattr(message, "content", None) or "").strip()
+        if user_text:
+            usage_observer._record_transcript("user", user_text)
 
     @flow_manager.event_handler("on_node_entered")
     async def on_node_entered(_fm: FlowManager, entered: NodeEntered) -> None:
         nonlocal handoff_fallback_task
         usage_observer.set_current_node(entered.node)
+        flow_manager.state["last_node"] = entered.node
         flow_manager.state["in_confirm_action"] = entered.node == "confirm_action"
         if entered.node == "confirm_action":
             usage_observer._readback_interrupted = False
@@ -646,6 +769,16 @@ async def run_bot(
             speech_timeout_strategy,
             entered.node,
             cfg.digit_turn_timeout_secs,
+        )
+        verified_now = bool(flow_manager.state.get("verified", False))
+        asyncio.create_task(
+            agent_desk_bus.update_node(
+                session_id=str(flow_manager.state.get("session_id") or pc_id),
+                node=entered.node,
+                otp_status=str(flow_manager.state.get("otp_status") or "not_started"),
+                customer_name=(flow_manager.state.get("customer_name") if verified_now else None),
+                awaiting_confirmation=(entered.node == "confirm_action"),
+            )
         )
         logger.info(
             f"[FLOW NODE] pc={pc_id} entered={entered.node} "
@@ -670,6 +803,11 @@ async def run_bot(
         conn_id = getattr(connection, "pc_id", pc_id)
         flow_manager.state["session_id"] = conn_id
         logger.info(f"WebRTC client connected ({conn_id}); starting flow at greet_and_identify")
+        await _create_call_session_record(conn_id)
+        await agent_desk_bus.start_call(
+            session_id=conn_id,
+            mock_sms_enabled=bool(cfg.enable_debug_endpoints and cfg.enable_mock_sms),
+        )
         await flow_manager.initialize(create_greet_and_identify_node())
 
     @transport.event_handler("on_client_disconnected")
@@ -694,4 +832,12 @@ async def run_bot(
     finally:
         if handoff_fallback_task is not None and not handoff_fallback_task.done():
             handoff_fallback_task.cancel()
+        usage_observer.flush_assistant_buffer()
+        final_sess_id = str(flow_manager.state.get("session_id") or pc_id)
+        try:
+            await invalidate_pending_for_session(final_sess_id)
+        except Exception:
+            pass
+        final_outcome = await _finalize_call_session_record(final_sess_id, flow_manager.state)
+        await agent_desk_bus.end_call(session_id=final_sess_id, outcome=final_outcome)
         usage_observer.log_summary()

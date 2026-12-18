@@ -1,6 +1,6 @@
 """5-node Pipecat Flows state machine integrating RAG, eligibility, confirmation, and handoff."""
 
-import re
+import asyncio
 import secrets
 import time
 from typing import Any
@@ -48,10 +48,16 @@ from app.services.confirmation_service import (
     cancel_confirmation,
     invalidate_pending_for_session,
 )
-from app.services.handoff_service import create_handoff_ticket
+from app.services.event_bus import agent_desk_bus
+from app.services.handoff_service import (
+    create_handoff_ticket,
+    refine_handoff_summary_and_broadcast,
+    serialize_handoff_ticket,
+)
 from app.services.otp_service import (
     create_and_send_otp,
     create_auth_session,
+    mask_phone,
     validate_auth_session,
     verify_otp,
 )
@@ -62,6 +68,8 @@ from app.tools.orders import (
     find_customer_by_order_id,
     find_customer_by_phone,
     get_orders_for_customer,
+    looks_like_order_id,
+    normalize_order_id,
     normalize_phone,
 )
 from app.tools.policies import search_policy as run_policy_search
@@ -128,6 +136,54 @@ def _build_deterministic_handoff_summary(
     )
 
 
+def _emit_tool_event(
+    flow_manager: FlowManager,
+    tool_name: str,
+    status: str,
+    label: str,
+) -> None:
+    """Schedule a non-blocking tool_event broadcast without leaking secrets."""
+    session_id = str(flow_manager.state.get("session_id") or "")
+    if not session_id:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+
+    async def _send() -> None:
+        try:
+            await agent_desk_bus.append_tool_event(
+                session_id=session_id,
+                tool_name=tool_name,
+                status=status,
+                label=label,
+            )
+        except Exception as exc:
+            logger.debug(f"tool_event broadcast skipped: {exc}")
+
+    loop.create_task(_send())
+
+
+def _schedule_background(coro) -> None:
+    """Fire-and-forget async task that logs errors instead of leaking unhandled tasks."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        coro.close()
+        return
+
+    task = loop.create_task(coro)
+
+    def _done(t: asyncio.Task) -> None:
+        if not t.cancelled():
+            exc = t.exception()
+            if exc is not None:
+                logger.debug(f"Background desk task finished with error: {exc}")
+
+    task.add_done_callback(_done)
+
+
 async def _persist_handoff_and_build_node(
     flow_manager: FlowManager,
     *,
@@ -139,8 +195,28 @@ async def _persist_handoff_and_build_node(
     customer_id = flow_manager.state.get("customer_id")
     customer_name = flow_manager.state.get("customer_name")
     verified = bool(flow_manager.state.get("verified", False))
-    order_id = flow_manager.state.get("selected_order_id") or flow_manager.state.get("requested_order_id")
+    otp_status = str(flow_manager.state.get("otp_status") or ("verified" if verified else "not_started"))
+    masked_phone = flow_manager.state.get("masked_phone")
+    caller_reason = flow_manager.state.get("caller_reason")
+    order_id = (
+        (flow_manager.state.get("selected_order_id") or flow_manager.state.get("requested_order_id"))
+        if verified
+        else None
+    )
     attempted = list(flow_manager.state.get("attempted_actions") or [])
+    transcript_snapshot = list(flow_manager.state.get("transcript") or [])
+
+    order_meta: dict[str, Any] | None = None
+    if verified and order_id:
+        for o in (flow_manager.state.get("prefetched_orders") or []):
+            if str(o.get("order_id", "")).upper() == str(order_id).upper():
+                order_meta = {
+                    "item_name": o.get("item_name"),
+                    "status": o.get("status"),
+                    "total_amount": o.get("total_amount"),
+                    "currency": o.get("currency", "INR"),
+                }
+                break
 
     flow_manager.state["handoff_reason"] = reason
     flow_manager.state["pending_action_id"] = None
@@ -155,7 +231,7 @@ async def _persist_handoff_and_build_node(
         logger.debug(f"Session confirmation cleanup skipped on handoff: {type(exc).__name__}")
 
     summary = _build_deterministic_handoff_summary(
-        customer_name=customer_name,
+        customer_name=(customer_name if verified else "Unverified Caller"),
         verified=verified,
         order_id=order_id,
         reason=reason,
@@ -169,17 +245,50 @@ async def _persist_handoff_and_build_node(
                 db,
                 HandoffRequest(
                     session_id=session_id,
-                    customer_id=str(customer_id) if customer_id else None,
+                    customer_id=str(customer_id) if (verified and customer_id) else None,
                     order_id=order_id,
                     reason=reason,
                     summary=summary,
                     attempted_actions=attempted,
                     priority=priority if priority in ("low", "normal", "high", "urgent") else "normal",
                 ),
+                otp_status=otp_status,
+                customer_name=(customer_name if verified else None),
+                masked_phone=masked_phone,
+                caller_reason=caller_reason,
+                order_summary_meta=order_meta,
+                transcript_snapshot=transcript_snapshot,
+                link_call_session=True,
             )
             await db.commit()
+            await db.refresh(ticket)
             ticket_ref = ticket.ticket_reference
+            ticket_uuid = ticket.id
+            serialized_ticket = serialize_handoff_ticket(ticket)
             flow_manager.state["handoff_ticket_reference"] = ticket_ref
+
+        _emit_tool_event(flow_manager, "human_handoff", "pending", f"Handoff ticket {ticket_ref}")
+        _schedule_background(
+            agent_desk_bus.emit(
+                "handoff_created",
+                session_id=session_id,
+                payload=serialized_ticket,
+            )
+        )
+        _schedule_background(
+            refine_handoff_summary_and_broadcast(
+                ticket_id=ticket_uuid,
+                session_id=session_id,
+                otp_status=otp_status,
+                customer_name=(customer_name if verified else None),
+                masked_phone=masked_phone,
+                reason=reason,
+                caller_reason=caller_reason,
+                order_id=order_id,
+                order_summary_meta=order_meta,
+                transcript_snapshot=transcript_snapshot,
+            )
+        )
     except Exception as exc:
         logger.warning(f"Failed to persist HandoffTicket cleanly: {type(exc).__name__}: {exc}")
 
@@ -243,6 +352,7 @@ async def _handle_search_policy(
     _record_latency(flow_manager, "retrieval_latencies_ms", (time.perf_counter() - t0) * 1000)
 
     if not result.found:
+        _emit_tool_event(flow_manager, "search_policy", "error", "No policy match")
         already_offered = bool(flow_manager.state.get("policy_handoff_offered"))
         flow_manager.state["policy_handoff_offered"] = True
         msg = (
@@ -259,6 +369,7 @@ async def _handle_search_policy(
             None,
         )
 
+    _emit_tool_event(flow_manager, "search_policy", "ok", "Policy matched")
     excerpts = [
         {
             "policy": m.title,
@@ -297,18 +408,18 @@ async def _handle_identify_caller(
             None,
         )
 
-    compact = re.sub(r"\s+", "", raw_identifier.upper())
-    is_order_id = compact.startswith("ORD")
+    is_order_id = looks_like_order_id(raw_identifier)
 
     if is_order_id:
         customer = await find_customer_by_order_id(raw_identifier)
         if customer is None:
+            _emit_tool_event(flow_manager, "identify_caller", "error", "Order ID not found")
             return (
                 {
                     "status": "not_found",
                     "message": (
-                        "No order matched that order ID. Politely ask the caller to repeat "
-                        "their order ID or share their 10-digit phone number."
+                        "No order matched that ID, and phone numbers require 10 digits. "
+                        "Politely ask the caller to repeat their order ID or share their full 10-digit phone number."
                     ),
                 },
                 None,
@@ -317,6 +428,7 @@ async def _handle_identify_caller(
         phone_10 = normalize_phone(raw_identifier)
         if phone_10 is None:
             logger.info(f"Rejected non-10-digit phone input (len={len(raw_identifier)})")
+            _emit_tool_event(flow_manager, "identify_caller", "error", "Invalid 10-digit phone")
             return (
                 {
                     "status": "invalid_phone",
@@ -330,6 +442,7 @@ async def _handle_identify_caller(
 
         customer = await find_customer_by_phone(phone_10)
         if customer is None:
+            _emit_tool_event(flow_manager, "identify_caller", "error", "Phone not found")
             return (
                 {
                     "status": "not_found",
@@ -344,6 +457,7 @@ async def _handle_identify_caller(
     flow_manager.state["customer_id"] = customer["id"]
     flow_manager.state["customer_name"] = customer["full_name"]
     flow_manager.state["customer_phone"] = customer["phone"]
+    flow_manager.state["masked_phone"] = mask_phone(customer["phone"])
     flow_manager.state["verified"] = False
     matched_order_id = customer.get("matched_order_id")
     flow_manager.state["requested_order_id"] = matched_order_id
@@ -363,6 +477,7 @@ async def _handle_identify_caller(
     _record_latency(flow_manager, "tool_latencies_ms", (time.perf_counter() - t0) * 1000)
 
     if otp_res is None:
+        _emit_tool_event(flow_manager, "identify_caller", "error", "OTP dispatch error")
         return (
             {
                 "status": "verification_error",
@@ -373,6 +488,8 @@ async def _handle_identify_caller(
 
     otp_status = otp_res.get("status")
     if otp_status == "locked_out":
+        flow_manager.state["otp_status"] = "account_locked"
+        _emit_tool_event(flow_manager, "identify_caller", "blocked", "Account OTP locked (5x/hr)")
         reason = "Verification locked out after failed OTP attempts."
         ticket_ref, handoff_node = await _persist_handoff_and_build_node(
             flow_manager, reason=reason, priority="high"
@@ -388,6 +505,7 @@ async def _handle_identify_caller(
 
     if otp_status != "sent":
         logger.warning(f"Unexpected OTP issue status {otp_status!r} for {customer['id']}")
+        _emit_tool_event(flow_manager, "identify_caller", "error", "OTP temporarily delayed")
         return (
             {
                 "status": "verification_error",
@@ -396,6 +514,8 @@ async def _handle_identify_caller(
             None,
         )
 
+    flow_manager.state["otp_status"] = "pending"
+    _emit_tool_event(flow_manager, "identify_caller", "pending", "OTP sent (pending)")
     return (
         {
             "status": "otp_sent",
@@ -459,7 +579,9 @@ async def _handle_verify_otp_code(
             )
 
         flow_manager.state["verified"] = True
+        flow_manager.state["otp_status"] = "verified"
         _record_attempted_action(flow_manager, "identity_verified")
+        _emit_tool_event(flow_manager, "verify_otp_code", "ok", "OTP verified")
 
         caller_reason = flow_manager.state.get("caller_reason")
         prefetched_orders: list[dict[str, Any]] | None = None
@@ -494,6 +616,7 @@ async def _handle_verify_otp_code(
 
     if status == "retry":
         logger.info(f"OTP mismatch for {customer_id}; {outcome.get('attempts_left')} attempt remaining.")
+        _emit_tool_event(flow_manager, "verify_otp_code", "error", "Wrong OTP (1 try left)")
         return (
             {
                 "status": "retry",
@@ -523,6 +646,10 @@ async def _handle_verify_otp_code(
                 None,
             )
         if resend.get("status") == "locked_out":
+            flow_manager.state["otp_status"] = (
+                "account_locked" if resend.get("lock_scope") == "account_hourly" else "failed_lockout"
+            )
+            _emit_tool_event(flow_manager, "verify_otp_code", "blocked", "OTP verification locked out")
             reason = "Verification locked out after expired/failed OTP attempts."
             ticket_ref, handoff_node = await _persist_handoff_and_build_node(
                 flow_manager, reason=reason, priority="high"
@@ -551,6 +678,11 @@ async def _handle_verify_otp_code(
         )
 
     if status == "locked_out":
+        lock_scope = outcome.get("lock_scope")
+        flow_manager.state["otp_status"] = (
+            "account_locked" if lock_scope == "account_hourly" else "failed_lockout"
+        )
+        _emit_tool_event(flow_manager, "verify_otp_code", "blocked", "OTP failed (locked out)")
         reason = "Verification locked out after repeated failed OTP attempts."
         ticket_ref, handoff_node = await _persist_handoff_and_build_node(
             flow_manager, reason=reason, priority="high"
@@ -597,7 +729,7 @@ async def _handle_get_order_status(
     flow_manager.state["active_intent"] = "order_status"
     order_id = args.get("order_id")
     if order_id:
-        flow_manager.state["selected_order_id"] = str(order_id).strip().upper()
+        flow_manager.state["selected_order_id"] = normalize_order_id(str(order_id))
     _record_attempted_action(flow_manager, "order_status_checked")
 
     orders = await get_orders_for_customer(
@@ -607,6 +739,13 @@ async def _handle_get_order_status(
     if not order_id:
         flow_manager.state["prefetched_orders"] = orders
     _record_latency(flow_manager, "tool_latencies_ms", (time.perf_counter() - t0) * 1000)
+    flow_manager.state["had_support_response"] = True
+    _emit_tool_event(
+        flow_manager,
+        "get_order_status",
+        "ok" if orders else "error",
+        f"Order {str(order_id).upper()}" if (order_id and orders) else ("Orders fetched" if orders else "Order not found"),
+    )
 
     if not orders:
         return (
@@ -671,7 +810,7 @@ async def _handle_request_action(
         )
 
     flow_manager.state["active_intent"] = action
-    flow_manager.state["selected_order_id"] = order_id.upper()
+    flow_manager.state["selected_order_id"] = normalize_order_id(order_id)
     if action == "return":
         flow_manager.state["return_reason"] = reason
     _record_attempted_action(flow_manager, f"checked_{action}_eligibility")
@@ -701,6 +840,7 @@ async def _handle_request_action(
                 )
     except OrderNotOwnedError:
         _record_latency(flow_manager, "tool_latencies_ms", (time.perf_counter() - t0) * 1000)
+        _emit_tool_event(flow_manager, "request_action", "blocked", "Order not found on account")
         return (
             {
                 "status": "not_found",
@@ -720,6 +860,12 @@ async def _handle_request_action(
     if eligibility.requires_human_review:
         flow_manager.state["selected_order_id"] = eligibility.order_id
         flow_manager.state["pending_review_reason"] = eligibility.reason
+        _emit_tool_event(
+            flow_manager,
+            "request_action",
+            "pending",
+            f"Human review flagged ({eligibility.order_id})",
+        )
         return (
             {
                 "status": "human_review_required",
@@ -746,6 +892,12 @@ async def _handle_request_action(
             "do not repeat the specialist offer."
             if already_offered
             else "offer a human specialist once if they want an exception (escalate only if they say yes)."
+        )
+        _emit_tool_event(
+            flow_manager,
+            "request_action",
+            "blocked",
+            f"{action.title()} ineligible ({eligibility.order_id})",
         )
         return (
             {
@@ -787,6 +939,12 @@ async def _handle_request_action(
         currency=confirmation.currency,
     )
     amount_desc = f", {confirmation.currency} {amount_str}" if amount_str else ""
+    _emit_tool_event(
+        flow_manager,
+        "request_action",
+        "pending",
+        f"Confirm {confirmation.action} ({confirmation.order_id})",
+    )
 
     return (
         {
@@ -861,6 +1019,7 @@ async def _handle_confirm_action(
         flow_manager.state["pending_action_meta"] = None
         _record_attempted_action(flow_manager, "action_cancelled_by_caller")
         _record_latency(flow_manager, "tool_latencies_ms", (time.perf_counter() - t0) * 1000)
+        _emit_tool_event(flow_manager, "confirm_action", "blocked", "Confirmation cancelled")
 
         return (
             {"status": "cancelled"},
@@ -935,6 +1094,7 @@ async def _handle_confirm_action(
         flow_manager.state["pending_action_meta"] = None
         flow_manager.state["duplicates_blocked"] = int(flow_manager.state.get("duplicates_blocked", 0)) + 1
         _record_latency(flow_manager, "tool_latencies_ms", (time.perf_counter() - t0) * 1000)
+        _emit_tool_event(flow_manager, "confirm_action", "blocked", "Confirmation expired or used")
         return (
             {"status": "expired_or_reused"},
             create_authenticated_support_node(
@@ -988,8 +1148,10 @@ async def _handle_confirm_action(
         or result.get("order_id")
     )
     flow_manager.state["last_transaction_id"] = tx_ref
+    flow_manager.state["had_support_response"] = True
     refreshed = await _refresh_prefetched_orders(flow_manager, customer_id)
     success_tts = build_action_success_tts(action=action, result=result)
+    _emit_tool_event(flow_manager, "confirm_action", "ok", f"{action.title()} processed ({tx_ref})")
 
     return (
         {
@@ -1030,7 +1192,7 @@ async def _handle_get_request_status(
     order_str = str(order_id).strip() if order_id else None
     flow_manager.state["active_intent"] = "tracking"
     if order_str:
-        flow_manager.state["selected_order_id"] = order_str.upper()
+        flow_manager.state["selected_order_id"] = normalize_order_id(order_str)
     _record_attempted_action(flow_manager, "request_status_checked")
 
     async with async_session_factory() as db:
@@ -1042,8 +1204,10 @@ async def _handle_get_request_status(
         )
 
     _record_latency(flow_manager, "tool_latencies_ms", (time.perf_counter() - t0) * 1000)
+    flow_manager.state["had_support_response"] = True
 
     if not refunds and not returns:
+        _emit_tool_event(flow_manager, "get_request_status", "error", "No refund/return found")
         return (
             {
                 "status": "not_found",
@@ -1056,6 +1220,7 @@ async def _handle_get_request_status(
             None,
         )
 
+    _emit_tool_event(flow_manager, "get_request_status", "ok", "Tracking status fetched")
     return (
         {
             "status": "ok",
@@ -1111,7 +1276,10 @@ _identify_caller_schema = FlowsFunctionSchema(
     name="identify_caller",
     description="Look up a customer by 10-digit phone or order ID and send an OTP.",
     properties={
-        "value": {"type": "string", "description": "Caller's 10-digit phone number or order ID."},
+        "value": {
+            "type": "string",
+            "description": "Caller's 10-digit phone number or order ID (e.g. ORD-1001 or 1001).",
+        },
         "reason": {"type": "string", "description": "Optional brief reason for calling."},
     },
     required=["value"],

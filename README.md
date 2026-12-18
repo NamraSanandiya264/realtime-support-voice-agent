@@ -1,58 +1,43 @@
-# Voice Ops Agent — Phase 2: PostgreSQL, Redis, Seed Orders & Pipecat Flows OTP Gate
+# Voice Ops Agent — Real-Time Support Voice Agent & Human Handoff Desk
 
-Real-time inbound order and refund support voice agent built with **Pipecat (`pipecat-ai`)**, **`pipecat-ai-flows`**, **FastAPI**, **PostgreSQL 16**, and **Redis 7**.
+Real-time inbound order and refund support voice agent (**Maya**) built with **Pipecat (`pipecat-ai`)**, **`pipecat-ai-flows`**, **FastAPI**, **PostgreSQL 16 + `pgvector`**, **Redis 7**, and a **React + Vite + Tailwind** split-screen demo console.
 
-In Phase 2, private order records live in PostgreSQL and are structurally locked behind a 4-node **`FlowManager`** state machine (`greet_and_identify` → `verify_otp` → `authenticated_support` → `human_handoff`). Until a caller verifies a 6-digit OTP stored in Redis (5-minute TTL, max 2 attempts), the LLM has **no order-lookup tool**.
+Private order records and actions (`cancel`, `return`, `refund`, `tracking`) are locked in code behind a 5-node **`FlowManager`** state machine (`greet_and_identify` → `verify_otp` → `authenticated_support` ↔ `confirm_action` → `human_handoff`) with public policy search (`search_policy`), spoken read-back confirmation guards, and live warm human handoff monitoring.
 
-## Architecture (Phase 2)
+## Architecture (Phase 4)
 
 ```text
-Browser Mic/Speaker (WebRTC via /prebuilt/)
-   │
-   ▼
-SmallWebRTCTransport ──▶ DeepgramSTTService (nova-3)
-   │                         │
-   │                         ▼
-   │                    FlowManager (4-node OTP gate)
-   │                    ├─ 1. greet_and_identify (identify_caller)
-   │                    ├─ 2. verify_otp         (verify_otp_code, escalate_to_human)
-   │                    ├─ 3. authenticated_support (get_order_status, escalate_to_human)
-   │                    └─ 4. human_handoff      (no tools)
-   │                         │
-   │                         ├──▶ PostgreSQL 16 (customers, orders)
-   │                         └──▶ Redis 7 (otp:{customer_id}, latest_otp + /ws/mock-sms)
-   │
-   └── ElevenLabsTTSService ◀── GoogleLLMService (gemini-2.5-flash)
+React Split-Screen Console (http://localhost:5173)
+   ├── Customer Phone Panel ──▶ WebRTC (/start, /sessions/.../api/offer) ──▶ DeepgramSTTService (nova-3)
+   │     ├── Live Mock SMS OTP Box (/ws/mock-sms)                                 │
+   │     ├── 5-Node Stepper & Transcript (/ws/agent-desk)                         ▼
+   │     └── Seeded Cheat Sheet                                              FlowManager (5 nodes)
+   │                                                                              │
+   └── Human Support Agent Desk ◀── /ws/agent-desk + /api/handoffs ◀──── PostgreSQL + pgvector + Redis 7
+                                                                                  ▲
+   ElevenLabsTTSService (eleven_flash_v2_5) ◀── _RetryingGoogleLLMService (gemini-2.5-flash)
 ```
 
 ## Project Layout
 
 ```text
 voice-ops-agent/
-├── docker-compose.yml               # PostgreSQL 16 + Redis 7 with healthchecks & volumes
+├── docker-compose.yml               # pgvector/pgvector:pg16 + redis:7-alpine
 ├── backend/
+│   ├── alembic.ini
+│   ├── migrations/versions/         # 0001 baseline, 0002 Phase 3 tables, 0003 Phase 4 call_sessions & desk
+│   ├── knowledge_base/              # 8 Markdown policy files ingested into pgvector
 │   ├── app/
-│   │   ├── __init__.py
-│   │   ├── main.py                  # FastAPI + WebRTC signaling + /ws/mock-sms + /api/debug/latest-otp
-│   │   ├── config.py                # Pydantic Settings (API keys, DB, Redis, OTP TTL)
-│   │   ├── db/
-│   │   │   ├── __init__.py
-│   │   │   ├── session.py           # Async SQLAlchemy engine, session factory, init_db()
-│   │   │   ├── models.py            # Customer (strict 10-digit phone) & Order ORM models
-│   │   │   └── seed.py              # Idempotent seed script (3 customers, 7 orders)
-│   │   ├── services/
-│   │   │   ├── __init__.py
-│   │   │   └── otp_service.py       # Redis OTP generation, verification, 2-attempt lockout & WS broadcast
-│   │   ├── tools/
-│   │   │   ├── __init__.py
-│   │   │   └── orders.py            # Strict 10-digit phone normalizer + async PostgreSQL queries
-│   │   └── pipeline/
-│   │       ├── __init__.py
-│   │       ├── bot.py               # SmallWebRTC + STT/LLM/TTS + FlowManager
-│   │       ├── flows.py             # 4-node Pipecat Flows state machine
-│   │       └── prompts.py           # Voice-optimized role and per-node instructions
-│   ├── pyproject.toml
-│   └── .env.example
+│   │   ├── main.py                  # FastAPI + WebRTC signaling + /ws/agent-desk + /api/handoffs
+│   │   ├── config.py                # Pydantic Settings (API keys, DB, Redis, RAG, CORS)
+│   │   ├── db/                      # Async SQLAlchemy engine, ORM models, idempotent seed.py
+│   │   ├── rag/                     # FastEmbed ONNX (BAAI/bge-small-en-v1.5) + pgvector retrieval
+│   │   ├── rules/                   # Deterministic eligibility rules & policy_config.py
+│   │   ├── services/                # OTP, confirmation tokens, event_bus, handoff_service, transactions, audit
+│   │   ├── tools/                   # Order queries, policy search, transaction helpers
+│   │   └── pipeline/                # SmallWebRTC + Deepgram + Gemini + ElevenLabs + FlowManager
+│   └── tests/                       # Phase 2–4 automated unit & integration tests
+├── frontend/                        # React + Vite + TypeScript + Tailwind split-screen UI
 └── README.md
 ```
 
@@ -79,21 +64,29 @@ voice-ops-agent/
    uv sync
    ```
 
-3. **Seed the PostgreSQL database** (idempotent — safe to re-run):
+3. **Run Alembic migrations, ingest policy docs, and seed test data:**
    ```bash
+   uv run alembic upgrade head
+   uv run python -m app.rag.ingest
    uv run python -m app.db.seed
    ```
 
-4. **Start the FastAPI + WebRTC server:**
+4. **Start the FastAPI + WebRTC backend (`--loop asyncio` required):**
    ```bash
-   uv run uvicorn app.main:app --host 0.0.0.0 --port 7860 --loop asyncio --reload
+   uv run uvicorn app.main:app --host 0.0.0.0 --port 7860 --loop asyncio
    ```
 
-5. **Open the Browser Test Client & Watch Mock SMS OTPs:**
-   - Voice UI: `http://localhost:7860/` (redirects to `/prebuilt/`)
-   - Latest OTP JSON: `http://localhost:7860/api/debug/latest-otp`
-   - Live OTP WebSocket: `ws://localhost:7860/ws/mock-sms`
-   - Prominent terminal logs also print every generated OTP (`[MOCK SMS] OTP for ...`).
+5. **Start the React split-screen frontend (new terminal inside `voice-ops-agent/frontend/`):**
+   ```bash
+   cd ../frontend
+   npm install
+   npm run dev
+   ```
+
+6. **Open the UIs:**
+   - **Split-Screen Voice Ops & Agent Desk:** `http://localhost:5173/`
+   - **Fallback Prebuilt WebRTC Client:** `http://localhost:7860/prebuilt/`
+   - **Latest OTP JSON (dev):** `http://localhost:7860/api/debug/latest-otp`
 
 ## Seeded Test Customers & Orders
 
@@ -105,8 +98,12 @@ voice-ops-agent/
 
 ## Useful Endpoints
 
-- `GET /` — Redirects to the prebuilt WebRTC test UI (`/prebuilt/`)
+- `GET /` — Redirects to `/prebuilt/`
 - `GET /health` — Server status and API key check
-- `GET /api/debug/latest-otp` — Most recent active OTP stored in Redis
-- `WS /ws/mock-sms` — Live WebSocket stream of generated mock SMS OTP payloads
+- `GET /api/config/public` — Public non-sensitive UI flags (`mock_sms_enabled`, `otp_ttl_seconds`)
+- `GET /api/calls/active` — Active call snapshot for mid-call browser refresh
+- `GET /api/handoffs` — Latest 25 warm handoff tickets (`created_at DESC`)
+- `PATCH /api/handoffs/{ticket_id}` — Transition ticket status (`ASSIGNED`, `RESOLVED`) with `AuditLog`
+- `WS /ws/agent-desk` — Live call state, transcript turns, tool badges, and handoff updates
+- `GET /api/debug/latest-otp` & `WS /ws/mock-sms` — Mock SMS OTP stream when debug flags are enabled
 - `POST /start`, `POST|PATCH /sessions/{session_id}/api/offer`, `POST|PATCH /api/offer` — SmallWebRTC signaling endpoints

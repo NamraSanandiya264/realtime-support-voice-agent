@@ -370,6 +370,62 @@ class PolicyChunk(Base):
     document: Mapped["PolicyDocument"] = relationship(back_populates="chunks")
 
 
+class CallSession(Base):
+    """Voice call session tracking lifecycle, OTP progress, and full transcript."""
+
+    __tablename__ = "call_sessions"
+    __table_args__ = (
+        CheckConstraint(
+            "outcome IN ('active', 'resolved', 'escalated_to_human', 'dropped')",
+            name="ck_call_sessions_valid_outcome",
+        ),
+        CheckConstraint(
+            "otp_status IN ('not_started', 'pending', 'verified', 'failed_lockout', 'account_locked')",
+            name="ck_call_sessions_valid_otp_status",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    customer_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("customers.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    outcome: Mapped[str] = mapped_column(
+        String(32),
+        default="active",
+        server_default="active",
+        nullable=False,
+        index=True,
+    )
+    otp_status: Mapped[str] = mapped_column(
+        String(32),
+        default="not_started",
+        server_default="not_started",
+        nullable=False,
+    )
+    last_node: Mapped[str] = mapped_column(
+        String(64),
+        default="greet_and_identify",
+        server_default="greet_and_identify",
+        nullable=False,
+    )
+    caller_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    transcript: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB,
+        nullable=False,
+        default=list,
+        server_default=text("'[]'::jsonb"),
+    )
+
+
 class HandoffTicket(Base):
     """Structured escalation ticket for human support review."""
 
@@ -383,6 +439,12 @@ class HandoffTicket(Base):
             "status IN ('OPEN', 'ASSIGNED', 'RESOLVED', 'CLOSED')",
             name="ck_handoff_tickets_valid_status",
         ),
+        Index(
+            "uq_handoff_tickets_call_session_id",
+            "call_session_id",
+            unique=True,
+            postgresql_where=text("call_session_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -392,6 +454,11 @@ class HandoffTicket(Base):
     )
     ticket_reference: Mapped[str] = mapped_column(String(32), unique=True, nullable=False, index=True)
     session_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    call_session_id: Mapped[str | None] = mapped_column(
+        String(128),
+        ForeignKey("call_sessions.id", ondelete="SET NULL"),
+        nullable=True,
+    )
     customer_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("customers.id", ondelete="SET NULL"),
@@ -404,8 +471,28 @@ class HandoffTicket(Base):
         nullable=True,
         index=True,
     )
+    customer_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    masked_phone: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    otp_status: Mapped[str] = mapped_column(
+        String(32),
+        default="not_started",
+        server_default="not_started",
+        nullable=False,
+    )
     reason: Mapped[str] = mapped_column(Text, nullable=False)
     summary: Mapped[str] = mapped_column(Text, nullable=False)
+    summary_bullets: Mapped[list[str]] = mapped_column(
+        JSONB,
+        nullable=False,
+        default=list,
+        server_default=text("'[]'::jsonb"),
+    )
+    transcript_snapshot: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB,
+        nullable=False,
+        default=list,
+        server_default=text("'[]'::jsonb"),
+    )
     attempted_actions: Mapped[list[str]] = mapped_column(
         JSONB,
         nullable=False,

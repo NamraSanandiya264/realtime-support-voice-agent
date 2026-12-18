@@ -9,8 +9,10 @@ from typing import Any
 
 import uvicorn
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
 from loguru import logger
+from pydantic import BaseModel
 from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
 from pipecat.transports.smallwebrtc.request_handler import (
     SmallWebRTCPatchRequest,
@@ -20,9 +22,15 @@ from pipecat.transports.smallwebrtc.request_handler import (
 from pipecat_ai_small_webrtc_prebuilt.frontend import SmallWebRTCPrebuiltUI
 
 from app.config import get_settings
-from app.db.session import close_db, init_db
+from app.db.session import async_session_factory, close_db, init_db
 from app.pipeline.bot import run_bot
 from app.rag.embeddings import warmup_embeddings
+from app.services.event_bus import agent_desk_bus
+from app.services.handoff_service import (
+    list_handoff_tickets,
+    serialize_handoff_ticket,
+    update_handoff_ticket_status,
+)
 from app.services.otp_service import close_redis, get_latest_otp, mock_sms_broadcaster
 
 _ORIGINAL_GETADDRINFO = socket.getaddrinfo
@@ -121,10 +129,23 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="Voice Ops Agent",
-    description="Phase 2 real-time WebRTC support voice agent with PostgreSQL, Redis, and Pipecat Flows OTP gate.",
-    version="0.2.0",
+    description="Phase 4 real-time WebRTC support voice agent with split-screen Agent Desk.",
+    version="0.4.0",
     lifespan=lifespan,
 )
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.allowed_origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+class HandoffStatusUpdateRequest(BaseModel):
+    status: str
+
 
 # Mount Pipecat's prebuilt WebRTC browser test UI at /prebuilt
 app.mount("/prebuilt", SmallWebRTCPrebuiltUI)
@@ -164,6 +185,82 @@ async def debug_latest_otp() -> dict[str, Any]:
         "active": True,
         **latest,
     }
+
+
+@app.get("/api/config/public")
+async def public_config() -> dict[str, Any]:
+    """Return non-sensitive runtime flags for the split-screen frontend."""
+    return {
+        "mock_sms_enabled": bool(settings.enable_debug_endpoints and settings.enable_mock_sms),
+        "otp_ttl_seconds": settings.otp_ttl_seconds,
+    }
+
+
+@app.get("/api/calls/active")
+async def active_call_snapshot() -> dict[str, Any]:
+    """Return live snapshot of the currently active call for page refresh re-hydration."""
+    return agent_desk_bus.get_active_snapshot()
+
+
+@app.get("/api/handoffs")
+async def get_handoffs() -> dict[str, Any]:
+    """Return the 25 most recent HandoffTicket records with strict privacy redaction."""
+    async with async_session_factory() as db:
+        tickets = await list_handoff_tickets(db, limit=25)
+    return {"tickets": [serialize_handoff_ticket(t) for t in tickets]}
+
+
+@app.patch("/api/handoffs/{ticket_id}")
+async def patch_handoff_status(
+    ticket_id: str,
+    body: HandoffStatusUpdateRequest,
+) -> dict[str, Any]:
+    """Transition handoff ticket status (OPEN -> ASSIGNED -> RESOLVED) with AuditLog."""
+    try:
+        ticket_uuid = uuid.UUID(ticket_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid ticket UUID.") from exc
+
+    async with async_session_factory() as db:
+        try:
+            updated = await update_handoff_ticket_status(db, ticket_uuid, body.status)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Handoff ticket not found.")
+        await db.commit()
+        await db.refresh(updated)
+        serialized = serialize_handoff_ticket(updated)
+
+    await agent_desk_bus.emit(
+        "handoff_updated",
+        session_id=updated.session_id,
+        payload=serialized,
+    )
+    return serialized
+
+
+@app.websocket("/ws/agent-desk")
+async def ws_agent_desk(websocket: WebSocket) -> None:
+    """Real-time WebSocket stream for Customer Phone & Human Agent Desk panels."""
+    await agent_desk_bus.connect(websocket)
+    try:
+        snapshot = agent_desk_bus.get_active_snapshot()
+        if snapshot.get("active"):
+            await websocket.send_json(
+                {
+                    "type": "call_snapshot",
+                    "session_id": snapshot.get("session_id"),
+                    "timestamp": snapshot.get("started_at"),
+                    "payload": snapshot,
+                }
+            )
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        await agent_desk_bus.disconnect(websocket)
+    except Exception:
+        await agent_desk_bus.disconnect(websocket)
 
 
 @app.websocket("/ws/mock-sms")

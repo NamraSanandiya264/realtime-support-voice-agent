@@ -388,7 +388,10 @@ class Phase3FlowIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 )
             ).scalars().all()
         self.assertEqual(len(tickets), 1)
-        self.assertIn("verified=False", tickets[0].summary)
+        self.assertEqual(tickets[0].customer_name, "Unverified Caller")
+        self.assertIsNone(tickets[0].customer_id)
+        self.assertIsNone(tickets[0].order_id)
+        self.assertIn("Unverified caller", tickets[0].summary)
 
         # High-value return (> INR 5000 on ORD-2007) asks caller first without auto-escalating
         fm2 = _new_flow_manager(track_readback=False)

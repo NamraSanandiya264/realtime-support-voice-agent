@@ -59,6 +59,10 @@ class Settings(BaseSettings):
     host: str = Field(default="0.0.0.0")
     port: int = Field(default=7860, ge=1, le=65535)
     log_level: str = Field(default="INFO")
+    allowed_origins: list[str] = Field(
+        default_factory=lambda: ["http://localhost:5173", "http://127.0.0.1:5173"],
+        description="CORS allowed frontend origins",
+    )
 
     # PostgreSQL, Redis & OTP settings (Phase 2)
     database_url: str = Field(

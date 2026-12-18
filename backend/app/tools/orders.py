@@ -12,6 +12,11 @@ from app.db.session import async_session_factory
 from app.rules.policy_config import ACTIVE_REFUND_STATUSES, TERMINAL_RETURN_STATUSES
 
 PHONE_10_DIGIT_RE = re.compile(r"^[0-9]{10}$")
+_EXPLICIT_ORDER_PREFIX_RE = re.compile(r"^(?:(?:ORDER|ORD)(?:ID|NUMBER|NO)?|ID)\d+$")
+_EXPLICIT_ORDER_TEXT_RE = re.compile(
+    r"^(?:O\.?R\.?D\.?[\s\-:#]*\S+|ORDER\s+(?:ID|NUMBER|NO|#)?[\s\-:#]*\S+|ID[\s\-:#]+\S+|#\s*\S+)",
+    re.IGNORECASE,
+)
 
 
 def normalize_phone(raw: str) -> str | None:
@@ -34,13 +39,29 @@ def normalize_phone(raw: str) -> str | None:
     return None
 
 
+def looks_like_order_id(raw: str) -> bool:
+    """Return True when input has an order prefix or is a short numeric order code (1-6 digits)."""
+    text = (raw or "").strip()
+    if not text:
+        return False
+    compact = re.sub(r"[^A-Z0-9]", "", text.upper())
+    if _EXPLICIT_ORDER_PREFIX_RE.match(compact) or _EXPLICIT_ORDER_TEXT_RE.match(text):
+        return True
+    if not re.search(r"[A-Za-z]", text):
+        digits = re.sub(r"\D", "", text)
+        if 1 <= len(digits) <= 6:
+            return True
+    return False
+
+
 def normalize_order_id(raw: str) -> str:
-    """Normalize spoken or typed order IDs like 'order 1001' into 'ORD-1001'."""
-    cleaned = re.sub(r"\s+", "", raw.strip().upper())
-    match = re.match(r"^(?:ORDER|ORD)-?(\d+)$", cleaned)
+    """Normalize spoken or typed order IDs like '1001', 'order id 1001', or 'ORD 1001' into 'ORD-1001'."""
+    text = (raw or "").strip().upper()
+    compact = re.sub(r"[^A-Z0-9]", "", text)
+    match = re.match(r"^(?:(?:ORDER|ORD)(?:ID|NUMBER|NO)?|ID)?(\d+)$", compact)
     if match:
         return f"ORD-{match.group(1)}"
-    return cleaned
+    return re.sub(r"\s+", "", text)
 
 
 def _customer_summary(customer: Customer) -> dict[str, str]:

@@ -290,6 +290,45 @@ class FlowOptimizationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("call get_order_status", node3["task_messages"][0]["content"])
         await r.delete(f"otp:{fake_fm.state['customer_id']}", LATEST_OTP_REDIS_KEY)
 
+    async def test_identify_and_verify_by_order_id_variants(self) -> None:
+        from app.tools.orders import looks_like_order_id, normalize_order_id
+
+        for variant in ("1001", "1 0 0 1", "ORD-1001", "ORD 1001", "O.R.D. 1001", "order id 1001", "order number 1001", "#1001", "ID 1001"):
+            self.assertTrue(looks_like_order_id(variant), f"Expected order ID detection for {variant!r}")
+            self.assertEqual(normalize_order_id(variant), "ORD-1001")
+
+        self.assertFalse(looks_like_order_id("9876543210"))
+        self.assertFalse(looks_like_order_id("987654321"))
+
+        r = get_redis_client()
+        for pat in ("otp:*", "otp_send_rate:*", "otp_fail_rate:*", "auth_session:*"):
+            keys = [k async for k in r.scan_iter(match=pat)]
+            if keys:
+                await r.delete(*keys)
+
+        # Bare numeric spoken order ID ("1001"), phrase ("order id 1001"), and unknown/short inputs
+        for raw_id in ("1001", "order id 1001"):
+            fm = SimpleNamespace(state={})
+            res, node = await _handle_identify_caller({"value": raw_id, "reason": "Check status"}, fm)
+            self.assertEqual(res["status"], "otp_sent", f"Failed for {raw_id!r}: {res}")
+            self.assertEqual(node["name"], "verify_otp")
+            self.assertEqual(fm.state["selected_order_id"], "ORD-1001")
+            raw_otp = await r.get(f"otp:{fm.state['customer_id']}")
+            self.assertIsNotNone(raw_otp)
+            import json
+            code = json.loads(raw_otp)["code"]
+            vres, vnode = await _handle_verify_otp_code({"code": code}, fm)
+            self.assertEqual(vres["status"], "verified")
+            self.assertEqual(vnode["name"], "authenticated_support")
+
+        bad_order_res, bad_order_node = await _handle_identify_caller({"value": "9999"}, SimpleNamespace(state={}))
+        self.assertEqual(bad_order_res["status"], "not_found")
+        self.assertIsNone(bad_order_node)
+
+        bad_phone_res, bad_phone_node = await _handle_identify_caller({"value": "987654321"}, SimpleNamespace(state={}))
+        self.assertEqual(bad_phone_res["status"], "invalid_phone")
+        self.assertIsNone(bad_phone_node)
+
     async def test_wrong_otp_twice_and_escalation_nodes(self) -> None:
         r = get_redis_client()
         for pat in ("otp:*", "otp_send_rate:*", "otp_fail_rate:*", "auth_session:*"):
