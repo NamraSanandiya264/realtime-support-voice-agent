@@ -22,6 +22,7 @@ from pipecat_ai_small_webrtc_prebuilt.frontend import SmallWebRTCPrebuiltUI
 from app.config import get_settings
 from app.db.session import close_db, init_db
 from app.pipeline.bot import run_bot
+from app.rag.embeddings import warmup_embeddings
 from app.services.otp_service import close_redis, get_latest_otp, mock_sms_broadcaster
 
 _ORIGINAL_GETADDRINFO = socket.getaddrinfo
@@ -105,6 +106,10 @@ async def lifespan(_app: FastAPI):
             loop_module,
         )
 
+    if settings.rag_enabled:
+        await warmup_embeddings()
+        logger.info("RAG embedding model warmed up.")
+
     yield
 
     logger.info("Shutting down SmallWebRTC handler, Redis, and PostgreSQL...")
@@ -145,7 +150,9 @@ async def health() -> dict[str, object]:
 
 @app.get("/api/debug/latest-otp")
 async def debug_latest_otp() -> dict[str, Any]:
-    """Return the most recently generated mock SMS OTP from Redis for local testing."""
+    """Return the most recently generated mock SMS OTP when explicitly enabled for dev."""
+    if not settings.enable_debug_endpoints:
+        raise HTTPException(status_code=404, detail="Debug endpoints are disabled.")
     latest = await get_latest_otp()
     if latest is None:
         return {
@@ -161,7 +168,10 @@ async def debug_latest_otp() -> dict[str, Any]:
 
 @app.websocket("/ws/mock-sms")
 async def ws_mock_sms(websocket: WebSocket) -> None:
-    """Stream newly generated mock SMS OTP codes to connected clients in real time."""
+    """Stream mock SMS OTPs only when both debug endpoints and mock SMS are enabled."""
+    if not (settings.enable_debug_endpoints and settings.enable_mock_sms):
+        await websocket.close(code=1008, reason="Mock SMS WebSocket is disabled.")
+        return
     await mock_sms_broadcaster.connect(websocket)
     try:
         latest = await get_latest_otp()

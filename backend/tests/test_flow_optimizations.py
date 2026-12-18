@@ -37,7 +37,16 @@ from pipecat.utils.asyncio.task_manager import TaskManager
 from pipecat.workers.runner import WorkerRunner
 
 from app.config import get_settings
-from app.pipeline.bot import _DelayedWaitingFillerProcessor, _apply_node_turn_timeout
+from app.pipeline.bot import (
+    _DelayedWaitingFillerProcessor,
+    _ElevenLabsTTSWithOpenTimeout,
+    _RetryingGoogleLLMService,
+    _apply_node_turn_timeout,
+    _build_llm_service,
+    _build_tts_service,
+    _configure_deepgram_open_timeout,
+)
+from app.pipeline.prompts import WELCOME_GREETING
 from app.pipeline.flows import (
     _handle_escalate_to_human,
     _handle_identify_caller,
@@ -53,7 +62,19 @@ from app.db.session import close_db
 
 
 class FlowOptimizationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        r = get_redis_client()
+        for prefix in ("otp_gen:*", "otp_fail_1h:*", "otp_lock_1h:*"):
+            keys = [k async for k in r.scan_iter(match=prefix)]
+            if keys:
+                await r.delete(*keys)
+
     async def asyncTearDown(self) -> None:
+        r = get_redis_client()
+        for prefix in ("otp_gen:*", "otp_fail_1h:*", "otp_lock_1h:*"):
+            keys = [k async for k in r.scan_iter(match=prefix)]
+            if keys:
+                await r.delete(*keys)
         await close_redis()
         await close_db()
 
@@ -138,6 +159,49 @@ class FlowOptimizationTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_ws_open_timeout_20s_applied(self) -> None:
+        settings = get_settings()
+        self.assertEqual(settings.ws_open_timeout_secs, 20.0)
+
+        captured_elevenlabs: dict[str, object] = {}
+        attempts = 0
+
+        async def fake_ws_connect(_self, uri: str, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise OSError(54, "Connection reset by peer")
+            captured_elevenlabs["uri"] = uri
+            captured_elevenlabs.update(kwargs)
+            return None
+
+        with patch("pipecat.services.websocket_service.WebsocketService._websocket_connect", new=fake_ws_connect):
+            tts = _build_tts_service(settings)
+            self.assertIsInstance(tts, _ElevenLabsTTSWithOpenTimeout)
+            await tts._websocket_connect("wss://api.elevenlabs.io/v1/text-to-speech/EXAVITQu4vr4xnSDxMaL/stream-input")
+        self.assertEqual(attempts, 2)
+        self.assertEqual(captured_elevenlabs["open_timeout"], 20.0)
+        self.assertEqual(settings.missing_api_keys(), [])
+
+        import deepgram.listen.v1.client as v1_client
+        import deepgram.listen.v1.raw_client as raw_client
+
+        for mod in (v1_client, raw_client):
+            captured_dg: dict[str, object] = {}
+            orig = getattr(mod, "_orig_websockets_client_connect", mod.websockets_client_connect)
+            with patch.object(
+                mod,
+                "_orig_websockets_client_connect",
+                create=True,
+                new=lambda *a, _cap=captured_dg, **kw: _cap.update(kw),
+            ):
+                mod.websockets_client_connect = mod._orig_websockets_client_connect  # type: ignore[attr-defined]
+                _configure_deepgram_open_timeout(20.0)
+                mod.websockets_client_connect("wss://api.deepgram.com/v1/listen")
+            mod._orig_websockets_client_connect = orig  # type: ignore[attr-defined]
+            self.assertEqual(captured_dg["open_timeout"], 20.0)
+        _configure_deepgram_open_timeout(settings.ws_open_timeout_secs)
+
     async def test_digit_pause_does_not_split_turn_when_timeout_is_one_second(self) -> None:
         strategy = SpeechTimeoutUserTurnStopStrategy(user_speech_timeout=1.0)
         tm = TaskManager()
@@ -169,6 +233,12 @@ class FlowOptimizationTests(unittest.IsolatedAsyncioTestCase):
         await strategy.cleanup()
 
     async def test_reason_capture_prefetch_reset_and_fallback(self) -> None:
+        r = get_redis_client()
+        for pat in ("otp:*", "otp_send_rate:*", "otp_fail_rate:*", "auth_session:*"):
+            keys = [k async for k in r.scan_iter(match=pat)]
+            if keys:
+                await r.delete(*keys)
+
         fake_fm = SimpleNamespace(state={})
         res1, node1 = await _handle_identify_caller(
             {"identifier": "9876543210", "reason": "Keyboard not delivered"},
@@ -179,7 +249,6 @@ class FlowOptimizationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fake_fm.state["caller_reason"], "Keyboard not delivered")
 
         # Read generated OTP from Redis, test updating reason on verify_otp_code, and verify RESET + pre-fetch
-        r = get_redis_client()
         raw_otp = await r.get(f"otp:{fake_fm.state['customer_id']}")
         self.assertIsNotNone(raw_otp)
         import json
@@ -222,13 +291,34 @@ class FlowOptimizationTests(unittest.IsolatedAsyncioTestCase):
         await r.delete(f"otp:{fake_fm.state['customer_id']}", LATEST_OTP_REDIS_KEY)
 
     async def test_wrong_otp_twice_and_escalation_nodes(self) -> None:
-        # Escalation is registered on greet_and_identify, verify_otp, and authenticated_support
+        r = get_redis_client()
+        for pat in ("otp:*", "otp_send_rate:*", "otp_fail_rate:*", "auth_session:*"):
+            keys = [k async for k in r.scan_iter(match=pat)]
+            if keys:
+                await r.delete(*keys)
+
+        # Escalation and RAG search are registered across the active Phase 3 nodes
         n1 = create_greet_and_identify_node()
         n2 = create_verify_otp_node()
         n3 = create_authenticated_support_node()
-        self.assertEqual([f.name for f in n1["functions"]], ["identify_caller", "escalate_to_human"])
-        self.assertEqual([f.name for f in n2["functions"]], ["verify_otp_code", "escalate_to_human"])
-        self.assertEqual([f.name for f in n3["functions"]], ["get_order_status", "escalate_to_human"])
+        self.assertEqual(
+            [f.name for f in n1["functions"]],
+            ["identify_caller", "search_policy", "escalate_to_human"],
+        )
+        self.assertEqual(
+            [f.name for f in n2["functions"]],
+            ["verify_otp_code", "search_policy", "escalate_to_human"],
+        )
+        self.assertEqual(
+            [f.name for f in n3["functions"]],
+            [
+                "get_order_status",
+                "request_action",
+                "get_request_status",
+                "search_policy",
+                "escalate_to_human",
+            ],
+        )
 
         # Refund before verification -> escalate_to_human works cleanly and removes all tools
         fake_fm = SimpleNamespace(state={})
@@ -242,7 +332,6 @@ class FlowOptimizationTests(unittest.IsolatedAsyncioTestCase):
 
         # Wrong OTP twice -> retry then locked_out -> human_handoff
         await _handle_identify_caller({"identifier": "9876543211"}, fake_fm)
-        r = get_redis_client()
         raw_otp = await r.get(f"otp:{fake_fm.state['customer_id']}")
         import json
 
@@ -313,9 +402,48 @@ class FlowOptimizationTests(unittest.IsolatedAsyncioTestCase):
             await worker.queue_frame(UserStartedSpeakingFrame())
             await asyncio.sleep(0.08)
             self.assertEqual([f for f in captured if isinstance(f, TTSSpeakFrame)], [])
+
+            # 4. Greeting suppresses filler until next UserStartedSpeakingFrame
+            captured.clear()
+            await worker.queue_frame(TTSSpeakFrame(text=WELCOME_GREETING))
+            await worker.queue_frame(LLMFullResponseStartFrame())
+            await worker.queue_frame(FunctionCallsStartedFrame(function_calls=[]))
+            await asyncio.sleep(0.08)
+            self.assertEqual(
+                [f.text for f in captured if isinstance(f, TTSSpeakFrame)],
+                [WELCOME_GREETING],
+            )
+
+            # 5. Goodbye permanently suppresses filler
+            captured.clear()
+            await worker.queue_frame(UserStartedSpeakingFrame())
+            await worker.queue_frame(TTSSpeakFrame(text="Thanks for calling SwiftCart!"))
+            await worker.queue_frame(UserStartedSpeakingFrame())
+            await worker.queue_frame(LLMFullResponseStartFrame())
+            await worker.queue_frame(FunctionCallsStartedFrame(function_calls=[]))
+            await asyncio.sleep(0.08)
+            self.assertEqual(len([f for f in captured if isinstance(f, TTSSpeakFrame)]), 1)
         finally:
             await runner.cancel()
             await asyncio.wait_for(run_task, timeout=5.0)
+
+    async def test_gemini_settings_and_error_apology(self) -> None:
+        settings = get_settings()
+        self.assertEqual(settings.waiting_filler_delay_secs, 3.5)
+        flow_state = {"in_human_handoff": False}
+        llm = _build_llm_service(settings, flow_state=flow_state)
+        self.assertIsInstance(llm, _RetryingGoogleLLMService)
+        self.assertEqual(llm._stream_idle_timeout_secs, 8.0)
+        self.assertTrue(llm._retry_on_timeout)
+        self.assertEqual(llm._settings.thinking.thinking_budget, 0)
+
+        pushed: list[object] = []
+        with patch.object(llm, "push_frame", new=AsyncMock(side_effect=lambda f, *a, **kw: pushed.append(f))):
+            with patch.object(GoogleLLMService, "push_error", new=AsyncMock()):
+                await llm.push_error("429 RESOURCE_EXHAUSTED", exception=RuntimeError("429 quota"))
+        apologies = [f for f in pushed if isinstance(f, TTSSpeakFrame)]
+        self.assertEqual(len(apologies), 1)
+        self.assertFalse(apologies[0].append_to_context)
 
 
 if __name__ == "__main__":

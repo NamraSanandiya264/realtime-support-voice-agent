@@ -2,7 +2,10 @@
 
 import asyncio
 from collections import defaultdict
+from functools import wraps
 
+import deepgram.listen.v1.client as deepgram_v1_client
+import deepgram.listen.v1.raw_client as deepgram_raw_client
 from loguru import logger
 from pipecat.audio.turn.smart_turn.local_smart_turn_v3 import LocalSmartTurnAnalyzerV3
 from pipecat.audio.vad.silero import SileroVADAnalyzer
@@ -10,6 +13,8 @@ from pipecat.audio.vad.vad_analyzer import VADParams
 from pipecat.flows import FlowManager
 from pipecat.flows.types import NodeEntered
 from pipecat.frames.frames import (
+    BotStartedSpeakingFrame,
+    BotStoppedSpeakingFrame,
     CancelFrame,
     EndFrame,
     ErrorFrame,
@@ -34,8 +39,8 @@ from pipecat.processors.aggregators.llm_response_universal import (
     LLMUserAggregatorParams,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
-from pipecat.services.cartesia.tts import CartesiaTTSService
 from pipecat.services.deepgram.stt import DeepgramSTTService
+from pipecat.services.elevenlabs.tts import ElevenLabsTTSService
 from pipecat.services.google.llm import GoogleLLMService
 from pipecat.transcriptions.language import Language
 from pipecat.transports.base_transport import TransportParams
@@ -54,6 +59,8 @@ from pipecat.workers.runner import WorkerRunner
 
 from app.config import Settings, get_settings
 from app.pipeline.flows import create_greet_and_identify_node
+from app.pipeline.prompts import WELCOME_GREETING
+from app.services.confirmation_service import invalidate_pending_for_session
 
 DIGIT_COLLECTION_NODES = frozenset({"greet_and_identify", "verify_otp"})
 
@@ -67,24 +74,41 @@ _WAITING_FILLER_PHRASES: tuple[str, ...] = (
 class _DelayedWaitingFillerProcessor(FrameProcessor):
     """Speak a brief non-context filler via TTS if an LLM/tool turn stays silent past delay_secs."""
 
+    _GOODBYE_HINTS: tuple[str, ...] = (
+        "thanks for calling",
+        "thank you for calling",
+        "goodbye",
+        "bye!",
+        "have a great day",
+        "take care",
+    )
+
     def __init__(
         self,
-        delay_secs: float = 2.5,
+        delay_secs: float = 3.5,
         phrases: tuple[str, ...] = _WAITING_FILLER_PHRASES,
+        flow_state: dict | None = None,
     ) -> None:
         super().__init__()
         self._delay_secs = max(0.0, delay_secs)
         self._phrases = phrases or _WAITING_FILLER_PHRASES
+        self._flow_state = flow_state if flow_state is not None else {}
         self._phrase_idx = 0
         self._timer_task: asyncio.Task | None = None
         self._filler_sent = False
         self._speech_emitted = False
         self._tool_in_progress = False
+        self._suppress_until_user_speech = False
+        self._call_ending = False
 
     def _reset_cycle(self) -> None:
         self._filler_sent = False
         self._speech_emitted = False
         self._tool_in_progress = False
+
+    def _text_signals_goodbye(self, text: str) -> bool:
+        lowered = (text or "").strip().lower()
+        return any(hint in lowered for hint in self._GOODBYE_HINTS)
 
     async def _cancel_timer(self) -> None:
         if self._timer_task is not None:
@@ -101,7 +125,14 @@ class _DelayedWaitingFillerProcessor(FrameProcessor):
             if self._timer_task is asyncio.current_task():
                 self._timer_task = None
 
-        if self._speech_emitted or self._filler_sent:
+        if (
+            self._speech_emitted
+            or self._filler_sent
+            or self._suppress_until_user_speech
+            or self._call_ending
+            or self._flow_state.get("suppress_filler")
+            or self._flow_state.get("in_human_handoff")
+        ):
             return
 
         phrase = self._phrases[self._phrase_idx % len(self._phrases)]
@@ -119,6 +150,10 @@ class _DelayedWaitingFillerProcessor(FrameProcessor):
             or self._timer_task is not None
             or self._filler_sent
             or self._speech_emitted
+            or self._suppress_until_user_speech
+            or self._call_ending
+            or self._flow_state.get("suppress_filler")
+            or self._flow_state.get("in_human_handoff")
         ):
             return
         self._timer_task = self.create_task(self._wait_and_speak(), name="waiting_filler_timer")
@@ -126,7 +161,14 @@ class _DelayedWaitingFillerProcessor(FrameProcessor):
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
 
-        if isinstance(frame, (CancelFrame, EndFrame, ErrorFrame, UserStartedSpeakingFrame, InterruptionFrame)):
+        if isinstance(frame, UserStartedSpeakingFrame):
+            await self._cancel_timer()
+            self._reset_cycle()
+            if not (self._call_ending or self._flow_state.get("in_human_handoff")):
+                self._suppress_until_user_speech = False
+        elif isinstance(frame, (CancelFrame, EndFrame, ErrorFrame, InterruptionFrame)):
+            if isinstance(frame, EndFrame):
+                self._call_ending = True
             await self._cancel_timer()
             self._reset_cycle()
         elif direction == FrameDirection.DOWNSTREAM:
@@ -138,9 +180,21 @@ class _DelayedWaitingFillerProcessor(FrameProcessor):
                 await self._cancel_timer()
                 self._speech_emitted = True
                 self._tool_in_progress = False
+                if self._text_signals_goodbye(frame.text):
+                    self._suppress_until_user_speech = True
+                    self._call_ending = True
             elif isinstance(frame, TTSSpeakFrame):
                 await self._cancel_timer()
                 self._reset_cycle()
+                text = (frame.text or "").strip()
+                if (
+                    text == WELCOME_GREETING
+                    or self._text_signals_goodbye(text)
+                    or self._flow_state.get("in_human_handoff")
+                ):
+                    self._suppress_until_user_speech = True
+                if self._text_signals_goodbye(text) or self._flow_state.get("in_human_handoff"):
+                    self._call_ending = True
             elif isinstance(frame, LLMFullResponseEndFrame):
                 if self._speech_emitted or not self._tool_in_progress:
                     await self._cancel_timer()
@@ -171,13 +225,21 @@ def _apply_node_turn_timeout(
 
 
 class _LLMUsageObserver(BaseObserver):
-    """Logs input/output tokens and request counts per Flow node, counting each MetricsFrame once."""
+    """Logs input/output tokens per node, enforces read-back guards, and ends call post-handoff."""
 
-    def __init__(self, pc_id: str) -> None:
+    def __init__(
+        self,
+        pc_id: str,
+        flow_state: dict | None = None,
+        on_handoff_spoken=None,
+    ) -> None:
         super().__init__()
         self._pc_id = pc_id
+        self._flow_state = flow_state if flow_state is not None else {}
+        self._on_handoff_spoken = on_handoff_spoken
         self.current_node: str = "uninitialized"
         self._seen_frame_ids: set[int] = set()
+        self._readback_interrupted: bool = False
         self.requests: int = 0
         self.total_input_tokens: int = 0
         self.total_output_tokens: int = 0
@@ -192,6 +254,30 @@ class _LLMUsageObserver(BaseObserver):
         if not data.first_push:
             return
         frame = data.frame
+
+        if self._flow_state.get("in_human_handoff"):
+            if isinstance(frame, (BotStartedSpeakingFrame, TTSSpeakFrame)):
+                self._flow_state["handoff_bot_started"] = True
+            elif isinstance(frame, BotStoppedSpeakingFrame) and self._flow_state.get("handoff_bot_started"):
+                if not self._flow_state.get("handoff_end_sent"):
+                    self._flow_state["handoff_end_sent"] = True
+                    if self._on_handoff_spoken is not None:
+                        await self._on_handoff_spoken()
+
+        if self._flow_state.get("in_confirm_action"):
+            if isinstance(frame, BotStartedSpeakingFrame):
+                self._readback_interrupted = False
+            elif isinstance(frame, (UserStartedSpeakingFrame, InterruptionFrame)):
+                if not self._flow_state.get("confirm_readback_complete"):
+                    self._readback_interrupted = True
+                    self._flow_state["confirm_readback_complete"] = False
+            elif isinstance(frame, BotStoppedSpeakingFrame):
+                if not self._readback_interrupted and not self._flow_state.get("confirm_readback_complete"):
+                    self._flow_state["confirm_readback_complete"] = True
+                    self._flow_state["confirm_readback_turn_seq"] = int(
+                        self._flow_state.get("user_turn_seq", 0)
+                    )
+
         if not isinstance(frame, MetricsFrame):
             return
         if frame.id in self._seen_frame_ids:
@@ -233,10 +319,67 @@ class _LLMUsageObserver(BaseObserver):
             f"total_in={self.total_input_tokens} total_out={self.total_output_tokens} "
             f"per_node=[{node_summary}]"
         )
+        tool_latencies = list(self._flow_state.get("tool_latencies_ms") or [])
+        retrieval_latencies = list(self._flow_state.get("retrieval_latencies_ms") or [])
+        avg_tool_ms = round(sum(tool_latencies) / len(tool_latencies), 2) if tool_latencies else 0.0
+        avg_ret_ms = (
+            round(sum(retrieval_latencies) / len(retrieval_latencies), 2)
+            if retrieval_latencies
+            else 0.0
+        )
+        logger.info(
+            f"[CALL SUMMARY] pc={self._pc_id} total_reqs={self.requests} "
+            f"total_in={self.total_input_tokens} total_out={self.total_output_tokens} "
+            f"tool_calls={len(tool_latencies)} avg_tool_ms={avg_tool_ms} "
+            f"rag_calls={len(retrieval_latencies)} avg_rag_ms={avg_ret_ms} "
+            f"escalations={int(self._flow_state.get('escalations_count', 0))} "
+            f"duplicates_blocked={int(self._flow_state.get('duplicates_blocked', 0))}"
+        )
+
+
+class _ElevenLabsTTSWithOpenTimeout(ElevenLabsTTSService):
+    """ElevenLabsTTSService with extended open_timeout and brief handshake retry."""
+
+    def __init__(self, *, ws_open_timeout_secs: float = 20.0, **kwargs) -> None:
+        self._ws_open_timeout_secs = ws_open_timeout_secs
+        super().__init__(**kwargs)
+
+    async def _websocket_connect(self, uri: str, **kwargs):
+        kwargs.setdefault("open_timeout", self._ws_open_timeout_secs)
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                return await super()._websocket_connect(uri, **kwargs)
+            except (OSError, TimeoutError) as exc:
+                last_exc = exc
+                if attempt < 2:
+                    logger.warning(
+                        f"ElevenLabs WebSocket connect failed ({exc}); retrying ({attempt + 1}/2)..."
+                    )
+                    await asyncio.sleep(0.4)
+        assert last_exc is not None
+        raise last_exc
+
+
+def _configure_deepgram_open_timeout(open_timeout_secs: float) -> None:
+    """Apply an explicit open_timeout to Deepgram's WebSocket connectors idempotently."""
+    for mod in (deepgram_v1_client, deepgram_raw_client):
+        target = getattr(mod, "_orig_websockets_client_connect", None)
+        if target is None:
+            target = mod.websockets_client_connect
+            mod._orig_websockets_client_connect = target  # type: ignore[attr-defined]
+
+        @wraps(target)
+        def _connect_with_timeout(*args, _target=target, **kwargs):
+            kwargs.setdefault("open_timeout", open_timeout_secs)
+            return _target(*args, **kwargs)
+
+        mod.websockets_client_connect = _connect_with_timeout  # type: ignore[assignment]
 
 
 def _build_stt_service(settings: Settings) -> DeepgramSTTService:
     """Create a streaming Deepgram STT service configured for low-latency turns."""
+    _configure_deepgram_open_timeout(settings.ws_open_timeout_secs)
     return DeepgramSTTService(
         api_key=settings.deepgram_api_key,
         settings=DeepgramSTTService.Settings(
@@ -248,24 +391,95 @@ def _build_stt_service(settings: Settings) -> DeepgramSTTService:
     )
 
 
-def _build_llm_service(settings: Settings) -> GoogleLLMService:
-    """Create a streaming Google Gemini LLM service."""
-    return GoogleLLMService(
+_GEMINI_FAILURE_APOLOGY = (
+    "Sorry, I'm having a quick connection issue right now. Could you say that again?"
+)
+
+
+def _extract_gemini_http_status(error_msg: str, exc: Exception | None) -> int | None:
+    """Detect HTTP 429 or 503 status from a Gemini API exception or error string."""
+    code = getattr(exc, "code", None)
+    if code in (429, 503):
+        return int(code)
+    text = f"{error_msg} {exc or ''}"
+    if "429" in text or "RESOURCE_EXHAUSTED" in text:
+        return 429
+    if "503" in text or "UNAVAILABLE" in text:
+        return 503
+    return None
+
+
+class _RetryingGoogleLLMService(GoogleLLMService):
+    """GoogleLLMService with thinking disabled, 429/503 logging, 1 retry, and fixed apology fallback."""
+
+    def __init__(self, *, flow_state: dict | None = None, **kwargs) -> None:
+        self._flow_state = flow_state if flow_state is not None else {}
+        super().__init__(**kwargs)
+
+    async def _process_context(self, context: LLMContext):
+        if self._flow_state.get("in_human_handoff"):
+            await self.push_frame(LLMFullResponseStartFrame())
+            await self.push_frame(LLMFullResponseEndFrame())
+            return
+        await super()._process_context(context)
+
+    async def _stream_response(self, context: LLMContext):
+        emitted_any = False
+        for attempt in range(2):
+            try:
+                async for chunk in super()._stream_response(context):
+                    emitted_any = True
+                    yield chunk
+                return
+            except Exception as exc:
+                status = _extract_gemini_http_status("", exc)
+                if status in (429, 503):
+                    logger.error(f"[GEMINI HTTP {status}] API error on attempt {attempt + 1}: {exc}")
+                if attempt == 0 and not emitted_any and status in (429, 503):
+                    await asyncio.sleep(0.4)
+                    continue
+                raise
+
+    async def push_error(
+        self,
+        error_msg: str,
+        exception: Exception | None = None,
+        **kwargs,
+    ):
+        status = _extract_gemini_http_status(error_msg, exception)
+        if status in (429, 503):
+            logger.error(f"[GEMINI HTTP {status}] {error_msg}")
+        if not self._flow_state.get("in_human_handoff"):
+            await self.push_frame(
+                TTSSpeakFrame(text=_GEMINI_FAILURE_APOLOGY, append_to_context=False)
+            )
+        await super().push_error(error_msg=error_msg, exception=exception, **kwargs)
+
+
+def _build_llm_service(settings: Settings, flow_state: dict | None = None) -> GoogleLLMService:
+    """Create Gemini 2.5 Flash LLM with thinking off, 8s idle timeout, 1 retry, and error apology."""
+    return _RetryingGoogleLLMService(
+        flow_state=flow_state,
         api_key=settings.google_api_key,
+        retry_on_timeout=True,
+        retry_timeout_secs=5.0,
+        stream_idle_timeout_secs=8.0,
         settings=GoogleLLMService.Settings(
             model=settings.google_model,
             temperature=settings.google_temperature,
+            thinking=GoogleLLMService.ThinkingConfig(thinking_budget=0),
         ),
     )
 
 
-def _build_tts_service(settings: Settings) -> CartesiaTTSService:
-    """Create a streaming Cartesia TTS service with word-level timestamps."""
-    return CartesiaTTSService(
-        api_key=settings.cartesia_api_key,
-        settings=CartesiaTTSService.Settings(
-            model=settings.cartesia_model,
-            voice=settings.cartesia_voice_id,
+def _build_tts_service(settings: Settings) -> ElevenLabsTTSService:
+    """Create a streaming ElevenLabs TTS service with extended handshake timeout."""
+    return _ElevenLabsTTSWithOpenTimeout(
+        ws_open_timeout_secs=settings.ws_open_timeout_secs,
+        api_key=settings.elevenlabs_api_key,
+        settings=ElevenLabsTTSService.Settings(
+            model=settings.elevenlabs_model,
+            voice=settings.elevenlabs_voice_id,
             language=Language.EN,
         ),
     )
@@ -294,8 +508,27 @@ async def run_bot(
         ),
     )
 
+    flow_state: dict = {
+        "session_id": pc_id,
+        "verified": False,
+        "track_readback_events": True,
+        "confirm_readback_complete": True,
+        "confirm_readback_turn_seq": 0,
+        "user_turn_seq": 0,
+        "in_confirm_action": False,
+        "in_human_handoff": False,
+        "suppress_filler": False,
+        "handoff_bot_started": False,
+        "handoff_end_sent": False,
+        "attempted_actions": [],
+        "tool_latencies_ms": [],
+        "retrieval_latencies_ms": [],
+        "escalations_count": 0,
+        "duplicates_blocked": 0,
+    }
+
     stt = _build_stt_service(cfg)
-    llm = _build_llm_service(cfg)
+    llm = _build_llm_service(cfg, flow_state=flow_state)
     tts = _build_tts_service(cfg)
 
     vad_analyzer = SileroVADAnalyzer(
@@ -329,7 +562,10 @@ async def run_bot(
         ),
     )
 
-    waiting_filler = _DelayedWaitingFillerProcessor(delay_secs=cfg.waiting_filler_delay_secs)
+    waiting_filler = _DelayedWaitingFillerProcessor(
+        delay_secs=cfg.waiting_filler_delay_secs,
+        flow_state=flow_state,
+    )
 
     pipeline = Pipeline(
         [
@@ -344,7 +580,20 @@ async def run_bot(
         ]
     )
 
-    usage_observer = _LLMUsageObserver(pc_id=pc_id)
+    handoff_fallback_task: asyncio.Task | None = None
+
+    async def _end_after_handoff_spoken() -> None:
+        nonlocal handoff_fallback_task
+        if handoff_fallback_task is not None and not handoff_fallback_task.done():
+            handoff_fallback_task.cancel()
+        logger.info(f"[HUMAN HANDOFF] Handoff announcement finished for pc={pc_id}; ending call.")
+        await worker.queue_frame(EndFrame())
+
+    usage_observer = _LLMUsageObserver(
+        pc_id=pc_id,
+        flow_state=flow_state,
+        on_handoff_spoken=_end_after_handoff_spoken,
+    )
 
     worker = PipelineWorker(
         pipeline,
@@ -353,6 +602,8 @@ async def run_bot(
             enable_usage_metrics=True,
         ),
         observers=[usage_observer],
+        setup_timeout_secs=max(40.0, cfg.ws_open_timeout_secs * 2),
+        start_timeout_secs=max(40.0, cfg.ws_open_timeout_secs * 2),
     )
 
     flow_manager = FlowManager(
@@ -361,10 +612,36 @@ async def run_bot(
         context_aggregator=context_aggregator,
         transport=transport,
     )
+    flow_manager.state.update(flow_state)
+    # Share exact state dict across FlowManager, LLM, waiting filler, and observer.
+    flow_state = flow_manager.state
+    usage_observer._flow_state = flow_state
+    waiting_filler._flow_state = flow_state
+    llm._flow_state = flow_state
+
+    async def _handoff_safety_timeout() -> None:
+        await asyncio.sleep(12.0)
+        if flow_manager.state.get("in_human_handoff") and not flow_manager.state.get("handoff_end_sent"):
+            flow_manager.state["handoff_end_sent"] = True
+            logger.warning(f"[HUMAN HANDOFF] Timeout waiting for BotStoppedSpeaking on pc={pc_id}; ending call.")
+            await worker.queue_frame(EndFrame())
+
+    @context_aggregator.user().event_handler("on_user_turn_stopped")
+    async def on_user_turn_stopped(_aggregator, _strategy, _message) -> None:
+        flow_manager.state["user_turn_seq"] = int(flow_manager.state.get("user_turn_seq", 0)) + 1
 
     @flow_manager.event_handler("on_node_entered")
     async def on_node_entered(_fm: FlowManager, entered: NodeEntered) -> None:
+        nonlocal handoff_fallback_task
         usage_observer.set_current_node(entered.node)
+        flow_manager.state["in_confirm_action"] = entered.node == "confirm_action"
+        if entered.node == "confirm_action":
+            usage_observer._readback_interrupted = False
+        if entered.node == "human_handoff":
+            flow_manager.state["in_human_handoff"] = True
+            flow_manager.state["suppress_filler"] = True
+            if handoff_fallback_task is None:
+                handoff_fallback_task = asyncio.create_task(_handoff_safety_timeout())
         applied_timeout = _apply_node_turn_timeout(
             speech_timeout_strategy,
             entered.node,
@@ -391,6 +668,7 @@ async def run_bot(
             return
         flow_initialized = True
         conn_id = getattr(connection, "pc_id", pc_id)
+        flow_manager.state["session_id"] = conn_id
         logger.info(f"WebRTC client connected ({conn_id}); starting flow at greet_and_identify")
         await flow_manager.initialize(create_greet_and_identify_node())
 
@@ -401,6 +679,10 @@ async def run_bot(
     ) -> None:
         conn_id = getattr(connection, "pc_id", pc_id)
         logger.info(f"WebRTC client disconnected ({conn_id}); stopping pipeline")
+        try:
+            await invalidate_pending_for_session(str(flow_manager.state.get("session_id") or conn_id))
+        except Exception as exc:
+            logger.debug(f"Disconnect confirmation cleanup skipped: {type(exc).__name__}")
         await runner.cancel()
 
     try:
@@ -410,4 +692,6 @@ async def run_bot(
         await runner.cancel()
         raise
     finally:
+        if handoff_fallback_task is not None and not handoff_fallback_task.done():
+            handoff_fallback_task.cancel()
         usage_observer.log_summary()

@@ -1,5 +1,6 @@
-"""Async SQLAlchemy engine, session factory, and schema initialization."""
+"""Async SQLAlchemy engine, session factory, and schema readiness check."""
 
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.config import get_settings
@@ -21,8 +22,9 @@ async_session_factory = async_sessionmaker(
 
 
 async def init_db() -> None:
-    """Create database tables if they do not already exist."""
+    """Verify PostgreSQL connectivity, enable pgvector, and ensure tables exist."""
     async with engine.begin() as conn:
+        await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
         await conn.run_sync(Base.metadata.create_all)
 
 

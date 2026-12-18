@@ -22,7 +22,7 @@ SmallWebRTCTransport ──▶ DeepgramSTTService (nova-3)
    │                         ├──▶ PostgreSQL 16 (customers, orders)
    │                         └──▶ Redis 7 (otp:{customer_id}, latest_otp + /ws/mock-sms)
    │
-   └── CartesiaTTSService ◀── GoogleLLMService (gemini-2.5-flash)
+   └── ElevenLabsTTSService ◀── GoogleLLMService (gemini-2.5-flash)
 ```
 
 ## Project Layout
@@ -63,7 +63,7 @@ voice-ops-agent/
 - **API Keys** in `backend/.env`:
   - `DEEPGRAM_API_KEY`
   - `GOOGLE_API_KEY`
-  - `CARTESIA_API_KEY`
+  - `ELEVENLABS_API_KEY`
 
 ## Setup & Run Instructions
 

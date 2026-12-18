@@ -1,5 +1,6 @@
 """Application configuration loaded from environment variables and .env."""
 
+from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
 
@@ -21,16 +22,16 @@ class Settings(BaseSettings):
     # Required AI provider credentials
     deepgram_api_key: str = Field(default="", description="Deepgram STT API key")
     google_api_key: str = Field(default="", description="Google Gemini API key")
-    cartesia_api_key: str = Field(default="", description="Cartesia TTS API key")
+    elevenlabs_api_key: str = Field(default="", description="ElevenLabs TTS API key")
 
     # Service model defaults
     deepgram_model: str = Field(default="nova-3", description="Deepgram streaming model")
     google_model: str = Field(default="gemini-2.5-flash", description="Google Gemini model")
     google_temperature: float = Field(default=0.4, ge=0.0, le=2.0)
-    cartesia_model: str = Field(default="sonic-3.6", description="Cartesia TTS model")
-    cartesia_voice_id: str = Field(
-        default="71a7ad14-091c-4e8e-a314-022ece01c121",
-        description="Cartesia voice UUID",
+    elevenlabs_model: str = Field(default="eleven_flash_v2_5", description="ElevenLabs TTS model")
+    elevenlabs_voice_id: str = Field(
+        default="EXAVITQu4vr4xnSDxMaL",
+        description="ElevenLabs voice ID",
     )
 
     # Silero VAD & turn-taking parameters
@@ -44,9 +45,14 @@ class Settings(BaseSettings):
         description="Extra silence floor (seconds) while collecting phone digits or OTP",
     )
     waiting_filler_delay_secs: float = Field(
-        default=2.5,
+        default=3.5,
         ge=0.0,
         description="Seconds of LLM silence before speaking a brief acknowledgement filler (0 disables)",
+    )
+    ws_open_timeout_secs: float = Field(
+        default=20.0,
+        gt=0.0,
+        description="WebSocket opening handshake timeout (seconds) for Deepgram STT and ElevenLabs TTS",
     )
 
     # FastAPI / Uvicorn server configuration
@@ -69,12 +75,48 @@ class Settings(BaseSettings):
         description="OTP expiration time-to-live in seconds",
     )
 
+    # Phase 3 RAG, business rules, auth/OTP hardening & safety defaults
+    rag_enabled: bool = Field(default=True)
+    embedding_model: str = Field(default="BAAI/bge-small-en-v1.5")
+    embedding_dimensions: int = Field(default=384, ge=1)
+    rag_top_k: int = Field(default=2, ge=1, le=5)
+    rag_similarity_threshold: float = Field(default=0.65, ge=0.0, le=1.0)
+    rag_context_max_tokens: int = Field(default=300, ge=50)
+    rag_timeout_seconds: float = Field(default=2.0, gt=0.0)
+    rag_chunk_max_tokens: int = Field(default=250, ge=50)
+    rag_chunk_overlap_tokens: int = Field(default=40, ge=0)
+
+    default_currency: str = Field(default="INR", min_length=3, max_length=3)
+    policy_version: str = Field(default="1.0")
+    return_window_days: int = Field(default=14, ge=1)
+    refund_window_days: int = Field(default=14, ge=1)
+    damage_report_window_hours: int = Field(default=48, ge=1)
+    max_auto_refund_amount: Decimal = Field(default=Decimal("5000.00"), gt=0)
+    refund_processing_min_days: int = Field(default=5, ge=1)
+    refund_processing_max_days: int = Field(default=7, ge=1)
+    return_pickup_min_days: int = Field(default=2, ge=1)
+    return_pickup_max_days: int = Field(default=3, ge=1)
+
+    action_confirmation_ttl_seconds: int = Field(default=120, ge=10)
+    auth_session_ttl_seconds: int = Field(default=1800, ge=60)
+    otp_max_attempts_per_call: int = Field(default=2, ge=1)
+    otp_max_failures_per_hour: int = Field(default=5, ge=1)
+    otp_lockout_window_seconds: int = Field(default=3600, ge=60)
+    otp_rate_limit_max_requests: int = Field(default=3, ge=1)
+    otp_rate_limit_window_seconds: int = Field(default=900, ge=60)
+
+    payment_provider: str = Field(default="mock")
+    logistics_provider: str = Field(default="mock")
+
+    enable_debug_endpoints: bool = Field(default=False)
+    enable_mock_sms: bool = Field(default=False)
+
     def missing_api_keys(self) -> list[str]:
         """Return environment variable names that are unset or still placeholders."""
         required = {
             "DEEPGRAM_API_KEY": self.deepgram_api_key,
             "GOOGLE_API_KEY": self.google_api_key,
-            "CARTESIA_API_KEY": self.cartesia_api_key,
+            "ELEVENLABS_API_KEY": self.elevenlabs_api_key,
         }
         missing: list[str] = []
         for env_name, value in required.items():

@@ -7,8 +7,9 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import joinedload
 
-from app.db.models import Customer, Order
+from app.db.models import Customer, Order, Refund, ReturnRequest
 from app.db.session import async_session_factory
+from app.rules.policy_config import ACTIVE_REFUND_STATUSES, TERMINAL_RETURN_STATUSES
 
 PHONE_10_DIGIT_RE = re.compile(r"^[0-9]{10}$")
 
@@ -92,15 +93,53 @@ async def get_orders_for_customer(
             stmt = stmt.where(Order.id == normalize_order_id(order_id))
 
         orders = (await session.scalars(stmt)).all()
+        if not orders:
+            return []
+
+        order_ids = [o.id for o in orders]
+        active_refunds = {
+            r.order_id: r
+            for r in (
+                await session.scalars(
+                    select(Refund).where(
+                        Refund.customer_id == customer_uuid,
+                        Refund.order_id.in_(order_ids),
+                        Refund.status.in_(ACTIVE_REFUND_STATUSES),
+                    )
+                )
+            ).all()
+        }
+        active_returns = {
+            ret.order_id: ret
+            for ret in (
+                await session.scalars(
+                    select(ReturnRequest).where(
+                        ReturnRequest.customer_id == customer_uuid,
+                        ReturnRequest.order_id.in_(order_ids),
+                        ~ReturnRequest.status.in_(TERMINAL_RETURN_STATUSES),
+                    )
+                )
+            ).all()
+        }
+
         return [
             {
                 "order_id": order.id,
                 "item_name": order.item_name,
                 "status": order.status,
                 "total_amount": f"{order.total_amount:.2f}",
+                "currency": order.currency,
+                "payment_status": order.payment_status,
+                "payment_method": order.payment_method,
                 "is_final_sale": order.is_final_sale,
                 "delivered_at": order.delivered_at.isoformat() if order.delivered_at else None,
                 "estimated_delivery": order.estimated_delivery,
+                "active_refund_status": (
+                    active_refunds[order.id].status if order.id in active_refunds else None
+                ),
+                "active_return_status": (
+                    active_returns[order.id].status if order.id in active_returns else None
+                ),
             }
             for order in orders
         ]
